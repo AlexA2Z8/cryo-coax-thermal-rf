@@ -8,6 +8,7 @@ anchor points from 10 mK to 300 K.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
@@ -23,6 +24,7 @@ class CryoMaterial:
     is_superconducting: bool = False
     tc_k: float | None = None
 
+    @cached_property
     def _interpolator(self) -> PchipInterpolator:
         return PchipInterpolator(
             np.log(np.asarray(self.t_grid_k, dtype=float)),
@@ -30,13 +32,16 @@ class CryoMaterial:
             extrapolate=True,
         )
 
+    @cached_property
+    def _interpolator_derivative(self) -> PchipInterpolator:
+        return self._interpolator.derivative()
+
     def thermal_conductivity(self, temp_k: float | np.ndarray) -> float | np.ndarray:
         """Return thermal conductivity k(T) in W/(m*K)."""
         t_arr = np.asarray(temp_k, dtype=float)
         if np.any(t_arr <= 0.0):
             raise ValueError("Temperature must be strictly positive (in Kelvin).")
-        interp = self._interpolator()
-        k_val = np.exp(interp(np.log(t_arr)))
+        k_val = np.exp(self._interpolator(np.log(t_arr)))
         return float(k_val) if np.ndim(temp_k) == 0 else k_val
 
     def dk_dt(self, temp_k: float | np.ndarray) -> float | np.ndarray:
@@ -44,10 +49,9 @@ class CryoMaterial:
         t_arr = np.asarray(temp_k, dtype=float)
         if np.any(t_arr <= 0.0):
             raise ValueError("Temperature must be strictly positive (in Kelvin).")
-        interp = self._interpolator()
         log_t = np.log(t_arr)
-        k_val = np.exp(interp(log_t))
-        dlogk_dlogt = interp.derivative()(log_t)
+        k_val = np.exp(self._interpolator(log_t))
+        dlogk_dlogt = self._interpolator_derivative(log_t)
         deriv = (k_val / t_arr) * dlogk_dlogt
         return float(deriv) if np.ndim(temp_k) == 0 else deriv
 

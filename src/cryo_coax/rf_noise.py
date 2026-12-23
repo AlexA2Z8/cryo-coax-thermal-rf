@@ -46,6 +46,27 @@ def effective_noise_temperature(freq_hz: float, n_photons: float) -> float:
     return float((H_PLANCK * freq_hz) / (K_BOLTZMANN * np.log1p(1.0 / n_photons)))
 
 
+def propagate_photons_through_coax(
+    freq_hz: float,
+    n_in: float,
+    alpha_np_per_m: float,
+    x_m: np.ndarray,
+    temp_k: np.ndarray,
+) -> float:
+    """Propagate thermal photons through a lossy coax with temperature profile T(x).
+
+    Solves dn/dx = -2*alpha*(n - n_BE(f, T(x))), so the cable both attenuates incoming
+    photons and emits its own. Each grid cell is treated exactly as an isothermal
+    attenuator at its midpoint temperature.
+    """
+    decay = np.exp(-2.0 * alpha_np_per_m * np.diff(x_m))
+    t_mid = 0.5 * (temp_k[:-1] + temp_k[1:])
+    n_curr = float(n_in)
+    for d, t in zip(decay, t_mid):
+        n_curr = n_curr * d + (1.0 - d) * bose_einstein_occupation(freq_hz, t)
+    return float(n_curr)
+
+
 def cascaded_thermal_photons(
     freq_hz: float,
     t_input_k: float,
@@ -56,6 +77,9 @@ def cascaded_thermal_photons(
 
     At each stage i with linear power attenuation A_i >= 1 and physical temperature T_i:
         n_i = n_{i-1} / A_i + (1 - 1 / A_i) * n_BE(f, T_i)
+
+    Lumped attenuators only: loss and emission in the connecting coax are not included
+    (see ``propagate_photons_through_coax`` and ``simulate_cryo_line``).
 
     Returns a list [n_in, n_stage_1, ..., n_stage_M].
     """

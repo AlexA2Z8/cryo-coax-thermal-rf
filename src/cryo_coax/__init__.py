@@ -15,6 +15,7 @@ from .rf_noise import (
     bose_einstein_occupation,
     cascaded_thermal_photons,
     effective_noise_temperature,
+    propagate_photons_through_coax,
 )
 from .analysis import (
     CoaxGeometry,
@@ -39,6 +40,7 @@ __all__ = [
     "bose_einstein_occupation",
     "cascaded_thermal_photons",
     "effective_noise_temperature",
+    "propagate_photons_through_coax",
     "CoaxGeometry",
     "StageSegment",
     "StageSummary",

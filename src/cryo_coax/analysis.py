@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import warnings
+
 import numpy as np
 
-from .materials import get_material
+from .materials import CryoMaterial, get_material
 from .rf_noise import (
     atten_db_per_m_to_neper_per_m,
     bose_einstein_occupation,
     db_to_linear_power,
     effective_noise_temperature,
+    propagate_photons_through_coax,
 )
 from .thermal_pde import ThermalSolveResult, solve_1d_thermal_pde
 
@@ -49,7 +52,13 @@ class StageSegment:
 
 @dataclass(frozen=True)
 class StageSummary:
-    """Thermal and RF budget summary at the cold end of a stage segment."""
+    """Thermal and RF budget summary at the cold end of a stage segment.
+
+    ``total_cold_stage_load_w`` is the heat arriving from the warmer side (coax plus
+    attenuator). ``net_stage_load_w`` also subtracts the heat leaving into the next colder
+    segment, which is negative when RF heating drives heat back up into this stage.
+    Compare ``net_stage_load_w`` with the stage's cooling power.
+    """
 
     stage_name: str
     t_cold_k: float
@@ -58,6 +67,7 @@ class StageSummary:
     coax_rf_dissipated_w: float
     attenuator_rf_dissipated_w: float
     total_cold_stage_load_w: float
+    net_stage_load_w: float
     p_rf_out_w: float
     n_photons_after_stage: float
     t_eff_noise_k: float
@@ -77,6 +87,36 @@ def default_dilution_fridge_line() -> list[StageSegment]:
     ]
 
 
+def _validate_line(segments: list[StageSegment], p_rf_in_w: float) -> None:
+    """Reject inputs that would otherwise give silently wrong results."""
+    if not segments:
+        raise ValueError("segments must be non-empty.")
+    if not np.isfinite(p_rf_in_w) or p_rf_in_w < 0.0:
+        raise ValueError("p_rf_in_w must be finite and non-negative.")
+    for warmer, colder in zip(segments, segments[1:]):
+        if not np.isclose(warmer.t_cold_k, colder.t_hot_k, rtol=1e-9, atol=0.0):
+            raise ValueError(
+                f"Segment '{colder.name}' has t_hot_k={colder.t_hot_k} K but the preceding "
+                f"segment '{warmer.name}' has t_cold_k={warmer.t_cold_k} K; they share a plate."
+            )
+
+
+def _check_solution(seg: StageSegment, mat: CryoMaterial, res: ThermalSolveResult) -> None:
+    """Raise if the solve failed; warn if it relied on extrapolated conductivity data."""
+    if not res.converged:
+        raise RuntimeError(
+            f"Thermal solve for segment '{seg.name}' did not converge in {res.iterations} iterations."
+        )
+    t_min, t_max = float(np.min(res.temp_k)), float(np.max(res.temp_k))
+    if t_min < mat.t_grid_k[0] * (1.0 - 1e-9) or t_max > mat.t_grid_k[-1] * (1.0 + 1e-9):
+        warnings.warn(
+            f"Segment '{seg.name}' spans {t_min:.4g}-{t_max:.4g} K, outside the {seg.material_key} "
+            f"conductivity data ({mat.t_grid_k[0]:g}-{mat.t_grid_k[-1]:g} K); k(T) is extrapolated.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def simulate_cryo_line(
     segments: list[StageSegment],
     p_rf_in_w: float = 1e-3,
@@ -91,9 +131,17 @@ def simulate_cryo_line(
     raising ``t_cold_actual_k`` above the nominal plate temperature ``t_cold_k``. Both the
     stage attenuator's blackbody noise temperature and (if ``propagate_stage_temps=True``)
     the hot boundary of the next colder coax segment use ``t_cold_actual_k``.
+
+    Photon noise includes attenuation and thermal emission distributed along each coax.
+
+    Segments are solved from warm to cold in one pass, so heat drawn by the next segment
+    appears in ``net_stage_load_w`` but does not feed back into a finite clamp's temperature.
+
+    Raises ``ValueError`` for invalid power or mismatched adjacent plate temperatures and
+    ``RuntimeError`` if a thermal solve does not converge. Warns if a segment's temperature
+    leaves the range of its conductivity data.
     """
-    if not segments:
-        raise ValueError("segments must be non-empty.")
+    _validate_line(segments, p_rf_in_w)
 
     summaries: list[StageSummary] = []
     p_curr = float(p_rf_in_w)
@@ -128,11 +176,18 @@ def simulate_cryo_line(
             cold_bc_exponent=seg.cold_bc_exponent,
             cold_heat_input_w=p_atten_diss if use_robin else 0.0,
         )
+        _check_solution(seg, mat, res)
+        if summaries:
+            prev = summaries[-1]
+            summaries[-1] = replace(
+                prev, net_stage_load_w=prev.total_cold_stage_load_w - res.q_hot_in_w
+            )
 
         t_cold_actual = float(res.temp_k[-1])
         coax_load = (res.q_cold_out_w - p_atten_diss) if use_robin else res.q_cold_out_w
         total_load = res.q_cold_out_w if use_robin else (res.q_cold_out_w + p_atten_diss)
 
+        n_curr = propagate_photons_through_coax(freq_hz, n_curr, alpha_np, res.x_m, res.temp_k)
         n_stage_eq = bose_einstein_occupation(freq_hz, t_cold_actual)
         n_curr = float((n_curr / a_lin) + (1.0 - 1.0 / a_lin) * n_stage_eq)
         t_eff = effective_noise_temperature(freq_hz, n_curr)
@@ -146,6 +201,7 @@ def simulate_cryo_line(
                 coax_rf_dissipated_w=res.q_rf_total_w,
                 attenuator_rf_dissipated_w=p_atten_diss,
                 total_cold_stage_load_w=total_load,
+                net_stage_load_w=total_load,
                 p_rf_out_w=p_after_atten,
                 n_photons_after_stage=n_curr,
                 t_eff_noise_k=t_eff,

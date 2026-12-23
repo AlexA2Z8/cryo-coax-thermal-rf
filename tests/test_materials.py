@@ -1,6 +1,9 @@
+import dataclasses
+
 import numpy as np
 import pytest
 
+import cryo_coax.materials as materials
 from cryo_coax.materials import MATERIAL_LIBRARY, get_material
 
 
@@ -27,3 +30,19 @@ def test_invalid_temperature_raises() -> None:
     mat = get_material("SS304")
     with pytest.raises(ValueError):
         mat.thermal_conductivity(0.0)
+
+
+def test_interpolator_is_built_once_per_material(monkeypatch: pytest.MonkeyPatch) -> None:
+    builds = []
+    real = materials.PchipInterpolator
+
+    def counting(*args, **kwargs):
+        builds.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(materials, "PchipInterpolator", counting)
+    mat = dataclasses.replace(get_material("SS304"))  # fresh instance, empty cache
+    for temp in (0.5, 4.0, 50.0):
+        mat.thermal_conductivity(temp)
+        mat.dk_dt(temp)
+    assert len(builds) == 1
