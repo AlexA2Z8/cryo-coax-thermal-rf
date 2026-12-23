@@ -103,3 +103,43 @@ def test_heat_flowing_back_from_colder_segment_raises_net_load() -> None:
 def test_last_stage_net_load_equals_total_load() -> None:
     last = simulate_cryo_line(default_dilution_fridge_line())[-1]
     assert last.net_stage_load_w == last.total_cold_stage_load_w
+
+
+# --- Frequency- and Tc-dependent loss ---------------------------------------
+
+def test_coax_dissipation_follows_frequency_scaled_loss() -> None:
+    seg = StageSegment("4K Stage", 50.0, 4.0, 0.25, "SS304")
+    out = simulate_cryo_line([seg], p_rf_in_w=1e-3, freq_hz=20.0e9)[0]
+    loss_db = 15.0 * 0.25  # 7.5 dB/m at 5 GHz doubles at 20 GHz
+    assert np.isclose(out.p_rf_out_w, 1e-3 * 10.0 ** (-loss_db / 10.0), rtol=1e-12)
+    assert np.isclose(out.coax_rf_dissipated_w, 1e-3 - out.p_rf_out_w, rtol=1e-4)
+
+
+def test_noise_frequency_does_not_change_heating_at_fixed_drive_frequency() -> None:
+    line = default_dilution_fridge_line()
+    low = simulate_cryo_line(line, freq_hz=1.0e9, drive_freq_hz=5.0e9)
+    high = simulate_cryo_line(line, freq_hz=15.0e9, drive_freq_hz=5.0e9)
+    assert [s.net_stage_load_w for s in low] == [s.net_stage_load_w for s in high]
+
+
+def test_cable_noise_loss_uses_noise_frequency() -> None:
+    # Undriven, so the temperature profile is identical and only the photon loss could differ.
+    seg = StageSegment("4K Stage", 50.0, 4.0, 0.25, "SS304")
+    ref = simulate_cryo_line([seg], p_rf_in_w=0.0, freq_hz=20.0e9)[0]
+    out = simulate_cryo_line([seg], p_rf_in_w=0.0, freq_hz=20.0e9, drive_freq_hz=1.0e9)[0]
+    assert out.n_photons_after_stage == ref.n_photons_after_stage
+
+
+def test_superconducting_segment_above_tc_raises() -> None:
+    seg = StageSegment("4K Stage", 50.0, 4.0, 0.25, "NbTi")
+    with pytest.raises(ValueError, match="4K Stage.*NbTi.*9.2"):
+        simulate_cryo_line([seg])
+
+
+def test_superconducting_segment_heated_above_tc_raises() -> None:
+    # Both plates are below Tc; an almost isolated clamp lets the attenuator heat past it.
+    seg = StageSegment(
+        "MXC", 4.0, 0.8, 0.15, "NbTi", cold_stage_atten_db=20.0, cold_clamp_conductance_w_per_k=1e-9
+    )
+    with pytest.raises(ValueError, match="MXC.*NbTi"):
+        simulate_cryo_line([seg], p_rf_in_w=1e-3)

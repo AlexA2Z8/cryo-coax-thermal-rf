@@ -20,7 +20,6 @@ from cryo_coax import (
     CoaxGeometry,
     StageSegment,
     bose_einstein_occupation,
-    cascaded_thermal_photons,
     get_material,
     simulate_cryo_line,
     solve_1d_thermal_pde,
@@ -158,7 +157,7 @@ def make_dashboard(output_path: Path, show: bool = True) -> None:
     for _, (a4, a_st, a_cp, a_mxc), _, _ in configs:
         out = simulate_cryo_line(_build_line(a4, a_st, a_cp, a_mxc), p_rf_in_w=1e-3, freq_hz=5.0e9, n_nodes=81)
         mxc_loads_uw.append(out[-1].total_cold_stage_load_w * 1e6 * n_lines)
-        still_loads_mw.append(out[2].total_cold_stage_load_w * 1e3 * n_lines)
+        still_loads_mw.append(out[2].net_stage_load_w * 1e3 * n_lines)
         n_ths.append(out[-1].n_photons_after_stage)
 
     mxc_arr = np.array(mxc_loads_uw)
@@ -176,7 +175,7 @@ def make_dashboard(output_path: Path, show: bool = True) -> None:
         s=88, edgecolors="black", linewidth=0.8, zorder=4,
     )
     cbar = fig.colorbar(sc, ax=ax, pad=0.02, aspect=26)
-    cbar.set_label("Still (0.8 K) load, 100 lines [mW]", fontsize=5.)
+    cbar.set_label("Still (0.8 K) net load, 100 lines [mW]", fontsize=5.)
 
     for i, (name, _, (dx, dy), ha) in enumerate(configs):
         weight = "bold" if name in {"20/0/20/20", "10/10/20/20"} else "normal"
@@ -194,7 +193,7 @@ def make_dashboard(output_path: Path, show: bool = True) -> None:
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlim(0.09, 65.0)
-    ax.set_ylim(7e-4, 4e-1)
+    ax.set_ylim(2e-4, 4e-1)
     ax.set_title("(b) 60 dB Attenuator Placement (4K/Still/CP/MXC), 100 Lines, 0 dBm @ 5 GHz")
     ax.set_xlabel("Total MXC (10 mK) heat load, 100 lines [µW]")
     ax.set_ylabel("Qubit thermal photon number, $n_{\\mathrm{th}}$")
@@ -247,18 +246,24 @@ def make_dashboard(output_path: Path, show: bool = True) -> None:
     # Panel (d): Frequency Landscape & Upstream Thermal-Leakage Floor
     # ------------------------------------------------------------------
     ax = axes[1, 1]
-    freqs_ghz = np.geomspace(1.0, 15.0, 200)
-    stage_temps = [50.0, 4.0, 0.8, 0.1, 0.01]
+    freqs_ghz = np.geomspace(1.0, 15.0, 60)
 
     curves = [
-        ("40 dB  (20 / 0 / 0 / 20)",   [0, 20,  0,  0, 20], "#d97706", "--"),
-        ("60 dB  (20 / 0 / 20 / 20)",  [0, 20,  0, 20, 20], "#1b365d", "-"),
-        ("60 dB  (10 / 10 / 20 / 20)", [0, 10, 10, 20, 20], "#0f766e", "-."),
-        ("70 dB  (20 / 0 / 20 / 30)",  [0, 20,  0, 20, 30], "#7c3aed", "-"),
+        ("40 dB  (20 / 0 / 0 / 20)",   (20,  0,  0, 20), "#d97706", "--"),
+        ("60 dB  (20 / 0 / 20 / 20)",  (20,  0, 20, 20), "#1b365d", "-"),
+        ("60 dB  (10 / 10 / 20 / 20)", (10, 10, 20, 20), "#0f766e", "-."),
+        ("70 dB  (20 / 0 / 20 / 30)",  (20,  0, 20, 30), "#7c3aed", "-"),
     ]
+    n_60db = None
     for lbl, attens, color, ls in curves:
-        n_vals = [cascaded_thermal_photons(fg * 1e9, 300.0, stage_temps, attens)[-1] for fg in freqs_ghz]
+        line = _build_line(*attens)
+        n_vals = [
+            simulate_cryo_line(line, freq_hz=float(fg * 1e9), drive_freq_hz=5.0e9, n_nodes=51)[-1].n_photons_after_stage
+            for fg in freqs_ghz
+        ]
         ax.plot(freqs_ghz, n_vals, color=color, ls=ls, lw=2.2, label=lbl)
+        if attens == (20, 0, 20, 20):
+            n_60db = n_vals
 
     n_eq_10mk = [bose_einstein_occupation(fg * 1e9, 0.01) for fg in freqs_ghz]
     ax.plot(freqs_ghz, n_eq_10mk, color="#374151", ls=":", lw=1.8, label="Ideal 10 mK equilibrium")
@@ -271,8 +276,8 @@ def make_dashboard(output_path: Path, show: bool = True) -> None:
             fontsize=5., color="#1d4ed8")
 
     ax.annotate(
-        "Upstream 100 mK photons\ncreate a flat leakage floor",
-        xy=(10.2, 1.44e-3), xytext=(9.4, 3.2e-5),
+        "Photons from 4 K and above\nset the leakage floor",
+        xy=(10.2, float(np.interp(10.2, freqs_ghz, n_60db))), xytext=(9.4, 3.2e-5),
         fontsize=5., color="#1b365d", ha="center",
         arrowprops=dict(arrowstyle="->", color="#1b365d", lw=0.9),
     )
@@ -292,7 +297,7 @@ def make_dashboard(output_path: Path, show: bool = True) -> None:
     )
     fig.text(
         0.5, 0.008,
-        "Baseline UT-085 1D steady-state model (excludes Kapitza resistance, anomalous skin effect, and dielectric loss).",
+        "Baseline UT-085 1D steady-state model with ideal stage clamps and √f conductor loss (excludes anomalous skin effect and dielectric loss).",
         ha="center", fontsize=5., color="#6b7280", style="italic",
     )
     fig.tight_layout(rect=[0.0, 0.025, 1.0, 0.96])

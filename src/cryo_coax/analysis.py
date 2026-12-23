@@ -102,12 +102,17 @@ def _validate_line(segments: list[StageSegment], p_rf_in_w: float) -> None:
 
 
 def _check_solution(seg: StageSegment, mat: CryoMaterial, res: ThermalSolveResult) -> None:
-    """Raise if the solve failed; warn if it relied on extrapolated conductivity data."""
+    """Raise if the solve failed or left the superconducting state; warn on extrapolated k(T)."""
     if not res.converged:
         raise RuntimeError(
             f"Thermal solve for segment '{seg.name}' did not converge in {res.iterations} iterations."
         )
     t_min, t_max = float(np.min(res.temp_k)), float(np.max(res.temp_k))
+    if mat.is_superconducting and mat.tc_k is not None and t_max >= mat.tc_k:
+        raise ValueError(
+            f"Segment '{seg.name}' reaches {t_max:.4g} K, at or above the {seg.material_key} critical "
+            f"temperature ({mat.tc_k:g} K). Its RF loss is only known in the superconducting state."
+        )
     if t_min < mat.t_grid_k[0] * (1.0 - 1e-9) or t_max > mat.t_grid_k[-1] * (1.0 + 1e-9):
         warnings.warn(
             f"Segment '{seg.name}' spans {t_min:.4g}-{t_max:.4g} K, outside the {seg.material_key} "
@@ -123,6 +128,7 @@ def simulate_cryo_line(
     freq_hz: float = 5.0e9,
     n_nodes: int = 101,
     propagate_stage_temps: bool = True,
+    drive_freq_hz: float | None = None,
 ) -> list[StageSummary]:
     """Simulate coupled thermal conduction, RF Joule loss, and photon noise across all stages.
 
@@ -132,17 +138,23 @@ def simulate_cryo_line(
     stage attenuator's blackbody noise temperature and (if ``propagate_stage_temps=True``)
     the hot boundary of the next colder coax segment use ``t_cold_actual_k``.
 
+    ``freq_hz`` is the frequency at which photon noise is evaluated. The RF drive that heats
+    the line is at ``drive_freq_hz``, which defaults to ``freq_hz``; set it explicitly to
+    sweep the noise frequency at fixed heating.
+
     Photon noise includes attenuation and thermal emission distributed along each coax.
 
     Segments are solved from warm to cold in one pass, so heat drawn by the next segment
     appears in ``net_stage_load_w`` but does not feed back into a finite clamp's temperature.
 
-    Raises ``ValueError`` for invalid power or mismatched adjacent plate temperatures and
-    ``RuntimeError`` if a thermal solve does not converge. Warns if a segment's temperature
-    leaves the range of its conductivity data.
+    Raises ``ValueError`` for invalid power or mismatched adjacent plate temperatures, or
+    if a superconducting segment reaches its critical temperature, and ``RuntimeError`` if a
+    thermal solve does not converge. Warns if a segment's temperature leaves the range of
+    its conductivity data.
     """
     _validate_line(segments, p_rf_in_w)
 
+    f_drive = freq_hz if drive_freq_hz is None else drive_freq_hz
     summaries: list[StageSummary] = []
     p_curr = float(p_rf_in_w)
     t_hot_next = segments[0].t_hot_k
@@ -150,7 +162,8 @@ def simulate_cryo_line(
 
     for idx, seg in enumerate(segments):
         mat = get_material(seg.material_key)
-        alpha_np = atten_db_per_m_to_neper_per_m(mat.rf_atten_db_per_m_5ghz)
+        alpha_np = atten_db_per_m_to_neper_per_m(mat.rf_attenuation_db_per_m(f_drive))
+        alpha_noise_np = atten_db_per_m_to_neper_per_m(mat.rf_attenuation_db_per_m(freq_hz))
 
         p_after_coax = p_curr * float(np.exp(-2.0 * alpha_np * seg.length_m))
         a_lin = db_to_linear_power(seg.cold_stage_atten_db)
@@ -187,7 +200,7 @@ def simulate_cryo_line(
         coax_load = (res.q_cold_out_w - p_atten_diss) if use_robin else res.q_cold_out_w
         total_load = res.q_cold_out_w if use_robin else (res.q_cold_out_w + p_atten_diss)
 
-        n_curr = propagate_photons_through_coax(freq_hz, n_curr, alpha_np, res.x_m, res.temp_k)
+        n_curr = propagate_photons_through_coax(freq_hz, n_curr, alpha_noise_np, res.x_m, res.temp_k)
         n_stage_eq = bose_einstein_occupation(freq_hz, t_cold_actual)
         n_curr = float((n_curr / a_lin) + (1.0 - 1.0 / a_lin) * n_stage_eq)
         t_eff = effective_noise_temperature(freq_hz, n_curr)

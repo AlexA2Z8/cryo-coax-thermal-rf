@@ -12,6 +12,8 @@ from functools import cached_property
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
+F_REF_HZ = 5.0e9  # Reference frequency of rf_atten_db_per_m_5ghz
+
 
 @dataclass(frozen=True)
 class CryoMaterial:
@@ -54,6 +56,19 @@ class CryoMaterial:
         dlogk_dlogt = self._interpolator_derivative(log_t)
         deriv = (k_val / t_arr) * dlogk_dlogt
         return float(deriv) if np.ndim(temp_k) == 0 else deriv
+
+    def rf_attenuation_db_per_m(self, freq_hz: float) -> float:
+        """Return RF attenuation [dB/m] at ``freq_hz``, scaled from the 5 GHz value.
+
+        Normal metals follow the classical skin effect, alpha ~ sqrt(f). Superconductors
+        keep their small 5 GHz value, which holds only below Tc. Temperature dependence,
+        the anomalous skin effect, and dielectric loss (alpha ~ f) are not modeled.
+        """
+        if freq_hz <= 0.0:
+            raise ValueError("Frequency must be strictly positive.")
+        if self.is_superconducting:
+            return self.rf_atten_db_per_m_5ghz
+        return float(self.rf_atten_db_per_m_5ghz * np.sqrt(freq_hz / F_REF_HZ))
 
 
 # Representative cryogenic thermal conductivity anchor points (T in K, k in W/(m*K)).

@@ -3,7 +3,8 @@
 Produces ``docs/kapitza_thermalization.png``:
   (a) Linear Robin clamp conductance sweep (G_clamp -> inf recovers the Dirichlet floor).
   (b) Boundary-law comparison: linear Robin (p=1), Kapitza (p=4), and e-ph (p=5)
-      vs. dissipated attenuator power, anchored to Yeh et al., J. Appl. Phys. 121, 224501 (2017).
+      vs. dissipated attenuator power, anchored at one point to Yeh et al., J. Appl. Phys. 121,
+      224501 (2017), and compared with the T ~ P^(1/5.4) trend measured there above 1 nW.
   (c) Qubit thermal photon number n_th(f) across 1-15 GHz under ideal vs. self-heated MXC pads.
   (d) Temperature profile T(x) along the MXC NbTi coax segment highlighting the clamp jump dT.
 
@@ -103,7 +104,7 @@ def make_thermalization_dashboard(output_path: Path, show: bool = True) -> None:
     ax.text(8.5e-3, 1.18e-2, "$n_{\\mathrm{th}} = 10^{-2}$ guide", fontsize=5., color="#4b5563", ha="right")
 
     ax.annotate(
-        "Converges to Dirichlet\n(100 mK upstream floor)",
+        "Converges to Dirichlet\n(upstream photon floor)",
         xy=(1.5e-4, n_dir), xytext=(1.2e-4, 2.2e-2),
         fontsize=5., color="#1b365d", ha="center",
         arrowprops=dict(arrowstyle="->", color="#1b365d", lw=0.9),
@@ -142,9 +143,13 @@ def make_thermalization_dashboard(output_path: Path, show: bool = True) -> None:
     # Reference anchor point from Yeh et al., J. Appl. Phys. 121, 224501 (2017)
     ax.scatter([30.0], [120.0], color="#111827", s=65, zorder=6, marker="D",
                label="Anchor: 120 mK @ 30 nW (Yeh et al., 2017)")
+    # Measured scaling T_n ~ P_d^(1/5.4), drawn over the measured range above 1 nW (up to 250 nW)
+    p_meas_nw = np.geomspace(1.0, 250.0, 40)
+    ax.plot(p_meas_nw, 120.0 * (p_meas_nw / 30.0) ** (1.0 / 5.4), color="#d97706", ls=":", lw=3.0, zorder=5,
+            label="Measured trend, $P_d^{1/5.4}$ (Yeh et al., 2017)")
     # Horizontal band for typical real idle saturation (30-53 mK)
     ax.axhspan(30.0, 53.0, color="#0f766e", alpha=0.09, zorder=0)
-    ax.text(0.032, 40.0, "Typical real idle floor\n(30–53 mK)", fontsize=5., color="#0f766e", va="center")
+    ax.text(300.0, 40.0, "Typical real idle floor\n(30–53 mK)", fontsize=5., color="#0f766e", va="center")
 
     ax.annotate(
         "Sub-linear $P_d^{1/5}$ bends away\nfrom linear runaway at high drive",
@@ -177,7 +182,9 @@ def make_thermalization_dashboard(output_path: Path, show: bool = True) -> None:
     for lbl, g_c, exp_p, p_in, color, ls in scenarios:
         line = default_dilution_fridge_line() if g_c is None else _with_mxc_clamp(g_c, exp_p)
         n_vals = [
-            simulate_cryo_line(line, p_rf_in_w=p_in, freq_hz=float(fg * 1e9), n_nodes=51)[-1].n_photons_after_stage
+            simulate_cryo_line(
+                line, p_rf_in_w=p_in, freq_hz=float(fg * 1e9), drive_freq_hz=f_qubit, n_nodes=51
+            )[-1].n_photons_after_stage
             for fg in freqs_ghz
         ]
         ax.plot(freqs_ghz, n_vals, color=color, ls=ls, lw=2.2, label=lbl)
@@ -241,7 +248,7 @@ def make_thermalization_dashboard(output_path: Path, show: bool = True) -> None:
     )
     fig.text(
         0.5, 0.008,
-        "Model anchored to Yeh et al., J. Appl. Phys. 121, 224501 (2017) (120 mK @ 30 nW); assumes steady-state 1D NbTi segment and fixed 5 GHz loss.",
+        "Clamp laws fitted at one point (120 mK @ 30 nW, Yeh et al., J. Appl. Phys. 121, 224501 (2017)); steady-state 1D model, 5 GHz drive, √f conductor loss.",
         ha="center", fontsize=5., color="#6b7280", style="italic",
     )
     fig.tight_layout(rect=[0.0, 0.025, 1.0, 0.96])

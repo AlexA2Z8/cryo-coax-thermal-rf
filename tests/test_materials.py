@@ -46,3 +46,19 @@ def test_interpolator_is_built_once_per_material(monkeypatch: pytest.MonkeyPatch
         mat.thermal_conductivity(temp)
         mat.dk_dt(temp)
     assert len(builds) == 1
+
+
+def test_normal_metal_loss_scales_as_sqrt_frequency() -> None:
+    mat = get_material("SS304")
+    assert np.isclose(mat.rf_attenuation_db_per_m(5.0e9), 7.5, rtol=1e-12)
+    assert np.isclose(mat.rf_attenuation_db_per_m(20.0e9), 15.0, rtol=1e-12)
+
+
+def test_superconductor_loss_is_not_skin_effect_scaled() -> None:
+    mat = get_material("NbTi")
+    assert mat.rf_attenuation_db_per_m(20.0e9) == mat.rf_attenuation_db_per_m(5.0e9)
+
+
+def test_rf_attenuation_rejects_nonpositive_frequency() -> None:
+    with pytest.raises(ValueError, match="[Ff]requency"):
+        get_material("SS304").rf_attenuation_db_per_m(0.0)
