@@ -2,9 +2,18 @@
 
 Solves the boundary value problem:
     -d/dx [ A * k(T) * dT/dx ] = q_prime(x),   x in [0, L]
-    T(0) = T_hot,   T(L) = T_cold
+    T(0) = T_hot
 
-using a node-centered finite-volume discretization with midpoint thermal
+with either:
+  * Ideal Dirichlet cold boundary: T(L) = T_cold  (``g_cold_w_per_k=None``), or
+  * Finite thermal-clamp / Kapitza / electron-phonon boundary (Robin or power-law):
+      -A * k(T) * dT/dx |_{x=L} + Q_cold_in = Q_clamp(T_L)
+    where
+      Q_clamp(T_L) = (G_ref * T_cold / p) * ((T_L / T_cold)^p - 1)
+    with p = 1 (linear Robin / bolted joint), p = 4 (Kapitza phonon boundary),
+    or p = 5 (normal-metal electron-phonon coupling).
+
+Uses a node-centered finite-volume discretization with midpoint thermal
 conductivity evaluation and damped Newton-Raphson iteration on a sparse
 tridiagonal Jacobian.
 """
@@ -31,6 +40,43 @@ class ThermalSolveResult:
     energy_balance_residual_w: float
     iterations: int
     converged: bool
+    cold_heat_input_w: float = 0.0
+    delta_t_clamp_k: float = 0.0
+
+
+def kapitza_linearized_conductance(c_kapitza_w_per_k4: float, t_stage_k: float) -> float:
+    """Return linearized conductance G_ref = 4 * C_K * T^3 [W/K] for Q = C_K * (T_L^4 - T^4)."""
+    if c_kapitza_w_per_k4 <= 0.0 or t_stage_k <= 0.0:
+        raise ValueError("c_kapitza_w_per_k4 and t_stage_k must be strictly positive.")
+    return float(4.0 * c_kapitza_w_per_k4 * (t_stage_k ** 3))
+
+
+def eph_linearized_conductance(sigma_vol_w_per_k5: float, t_stage_k: float) -> float:
+    """Return linearized conductance G_ref = 5 * (Sigma * V) * T^4 [W/K] for Q = Sigma*V*(T^5 - T_s^5)."""
+    if sigma_vol_w_per_k5 <= 0.0 or t_stage_k <= 0.0:
+        raise ValueError("sigma_vol_w_per_k5 and t_stage_k must be strictly positive.")
+    return float(5.0 * sigma_vol_w_per_k5 * (t_stage_k ** 4))
+
+
+def _trapz(y: np.ndarray, x: np.ndarray) -> float:
+    """Integrate y(x) using NumPy 2.x ``trapezoid`` or NumPy 1.x ``trapz``."""
+    fn = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+    return float(fn(y, x))
+
+
+def _clamp_flux_and_deriv(
+    t_node_k: float,
+    t_stage_k: float,
+    g_ref_w_per_k: float,
+    exponent: float,
+) -> tuple[float, float]:
+    """Evaluate boundary flux Q_clamp(T_L) [W] and dQ_clamp/dT_L [W/K]."""
+    u = t_node_k / t_stage_k
+    if exponent == 1.0:
+        return g_ref_w_per_k * (t_node_k - t_stage_k), g_ref_w_per_k
+    q_val = (g_ref_w_per_k * t_stage_k / exponent) * (u ** exponent - 1.0)
+    dq_dt = g_ref_w_per_k * (u ** (exponent - 1.0))
+    return float(q_val), float(dq_dt)
 
 
 def solve_1d_thermal_pde(
@@ -43,7 +89,10 @@ def solve_1d_thermal_pde(
     q_prime_func: Callable[[np.ndarray], np.ndarray] | None = None,
     n_nodes: int = 101,
     tol: float = 1e-12,
-    max_iter: int = 50,
+    max_iter: int = 80,
+    g_cold_w_per_k: float | None = None,
+    cold_bc_exponent: float = 1.0,
+    cold_heat_input_w: float = 0.0,
 ) -> ThermalSolveResult:
     """Solve steady-state 1D nonlinear heat conduction with optional RF Joule heating.
 
@@ -54,7 +103,7 @@ def solve_1d_thermal_pde(
     area_m2 : float
         Effective metallic cross-sectional area A [m^2].
     t_hot_k, t_cold_k : float
-        Dirichlet boundary temperatures at x=0 and x=L [K].
+        Hot boundary temperature T(0) and cold plate/bath temperature T_cold [K].
     k_func : callable
         Thermal conductivity k(T) [W/(m*K)] accepting a 1D NumPy array.
     dk_dt_func : callable, optional
@@ -64,9 +113,18 @@ def solve_1d_thermal_pde(
     n_nodes : int
         Total number of grid points including boundaries (must be >= 3).
     tol : float
-        Relative infinity-norm tolerance for Newton residual convergence.
+        Relative infinity-norm tolerance for Newton residual / step convergence.
     max_iter : int
         Maximum Newton iterations.
+    g_cold_w_per_k : float, optional
+        Linearized cold-end thermal-clamp conductance G_ref [W/K] evaluated at ``t_cold_k``.
+        If ``None`` (default), an ideal Dirichlet boundary T(L) = T_cold is imposed.
+    cold_bc_exponent : float
+        Power-law exponent p >= 1 for the cold boundary flux:
+        p = 1 (linear Robin / metallic joint), p = 4 (Kapitza), p = 5 (electron-phonon).
+    cold_heat_input_w : float
+        Local heat load [W] (e.g., RF dissipation inside a cold-stage attenuator)
+        injected directly at node x = L upstream of the clamp thermal resistance.
     """
     if length_m <= 0.0 or area_m2 <= 0.0:
         raise ValueError("length_m and area_m2 must be strictly positive.")
@@ -74,6 +132,10 @@ def solve_1d_thermal_pde(
         raise ValueError("Boundary temperatures must be strictly positive (in Kelvin).")
     if n_nodes < 3:
         raise ValueError("n_nodes must be at least 3.")
+    if g_cold_w_per_k is not None and g_cold_w_per_k < 0.0:
+        raise ValueError("g_cold_w_per_k must be non-negative (or None for Dirichlet).")
+    if cold_bc_exponent < 1.0:
+        raise ValueError("cold_bc_exponent must be >= 1.0.")
 
     x = np.linspace(0.0, length_m, n_nodes)
     h = length_m / (n_nodes - 1)
@@ -86,75 +148,135 @@ def solve_1d_thermal_pde(
     else:
         dk_dt_eval = dk_dt_func
 
-    # Linear initial guess
-    t = np.linspace(t_hot_k, t_cold_k, n_nodes)
-    n_int = n_nodes - 2
+    use_robin = g_cold_w_per_k is not None
     scale = area_m2 / (h * h)
 
+    # Smart initial guess for the cold boundary node avoids overshoot on p=4,5 power laws
+    if use_robin and g_cold_w_per_k > 0.0 and cold_heat_input_w > 0.0:
+        u_init = (1.0 + (cold_bc_exponent * cold_heat_input_w) / (g_cold_w_per_k * t_cold_k)) ** (
+            1.0 / cold_bc_exponent
+        )
+        t_cold_init = max(t_cold_k, t_cold_k * u_init)
+    else:
+        t_cold_init = t_cold_k
+
+    t = np.linspace(t_hot_k, t_cold_init, n_nodes)
+
+    def _residual(t_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        t_mid_loc = 0.5 * (t_arr[:-1] + t_arr[1:])
+        k_mid_loc = np.asarray(k_func(t_mid_loc), dtype=float)
+        res_int = scale * (
+            -k_mid_loc[1:] * (t_arr[2:] - t_arr[1:-1])
+            + k_mid_loc[:-1] * (t_arr[1:-1] - t_arr[:-2])
+        ) - q_vec[1:-1]
+        if not use_robin:
+            return res_int, k_mid_loc, t_mid_loc
+
+        q_clamp_val, _ = _clamp_flux_and_deriv(float(t_arr[-1]), t_cold_k, g_cold_w_per_k, cold_bc_exponent)
+        res_last = (
+            q_clamp_val
+            + (area_m2 / h) * k_mid_loc[-1] * (t_arr[-1] - t_arr[-2])
+            - 0.5 * h * q_vec[-1]
+            - cold_heat_input_w
+        ) / h
+        return np.append(res_int, res_last), k_mid_loc, t_mid_loc
+
+    n_unknown = (n_nodes - 1) if use_robin else (n_nodes - 2)
+    sl = slice(1, None) if use_robin else slice(1, -1)
     converged = False
     it = 0
 
     for it in range(1, max_iter + 1):
-        t_mid = 0.5 * (t[:-1] + t[1:])
-        k_mid = np.asarray(k_func(t_mid), dtype=float)
+        res, k_mid, t_mid = _residual(t)
         dk_mid = np.asarray(dk_dt_eval(t_mid), dtype=float)
 
-        # Conservative residual at interior nodes i = 1 .. n_nodes - 2:
-        # R_i = (A / h^2) * [ -k_{i+1/2} (T_{i+1} - T_i) + k_{i-1/2} (T_i - T_{i-1}) ] - q'_i = 0
-        flux_right = -k_mid[1:] * (t[2:] - t[1:-1])
-        flux_left = -k_mid[:-1] * (t[1:-1] - t[:-2])
-        res = scale * (flux_right - flux_left) - q_vec[1:-1]
-
-        res_scale = max(float(np.max(np.abs(q_vec))), float(scale * np.max(k_mid) * abs(t_hot_k - t_cold_k)), 1e-18)
-        if np.max(np.abs(res)) / res_scale < tol:
+        q_scale = max(
+            float(np.max(np.abs(q_vec))),
+            abs(cold_heat_input_w) / h,
+            float(scale * np.max(k_mid) * max(abs(t_hot_k - t_cold_k), abs(t[-1] - t_cold_k))),
+            1e-18,
+        )
+        if np.max(np.abs(res)) / q_scale < tol:
             converged = True
             break
 
-        # Exact sparse tridiagonal Jacobian dR/dT_int
         dt_right = t[2:] - t[1:-1]
         dt_left = t[1:-1] - t[:-2]
 
-        main_diag = scale * (
+        int_main = scale * (
             k_mid[1:] - 0.5 * dk_mid[1:] * dt_right
             + k_mid[:-1] + 0.5 * dk_mid[:-1] * dt_left
         )
-        upper_diag = scale * (-k_mid[1:] - 0.5 * dk_mid[1:] * dt_right)[:-1]
-        lower_diag = scale * (-k_mid[:-1] + 0.5 * dk_mid[:-1] * dt_left)[1:]
+        int_upper = scale * (-k_mid[1:] - 0.5 * dk_mid[1:] * dt_right)
+        int_lower = scale * (-k_mid[:-1] + 0.5 * dk_mid[:-1] * dt_left)
 
-        jac = diags([lower_diag, main_diag, upper_diag], offsets=[-1, 0, 1], shape=(n_int, n_int), format="csc")
-        delta = spsolve(jac, -res)
+        rhs = -res.copy()
+        if not use_robin:
+            main_diag = int_main
+            upper_diag = int_upper[:-1]
+            lower_diag = int_lower[1:]
+        else:
+            _, dq_clamp_dt = _clamp_flux_and_deriv(float(t[-1]), t_cold_k, g_cold_w_per_k, cold_bc_exponent)
+            dt_last = t[-1] - t[-2]
+            last_main = (dq_clamp_dt / h) + scale * (k_mid[-1] + 0.5 * dk_mid[-1] * dt_last)
+            last_lower = scale * (-k_mid[-1] + 0.5 * dk_mid[-1] * dt_last)
 
-        # Backtracking line search to guarantee T > 0 and monotone residual decrease
+            # Row-scale stiff Robin boundary row so Jacobian stays well-conditioned as G -> inf
+            row_scale_last = max(1.0, abs(last_main) / max(float(np.max(np.abs(int_main))), 1e-18))
+            main_diag = np.append(int_main, last_main / row_scale_last)
+            upper_diag = int_upper
+            lower_diag = np.append(int_lower[1:], last_lower / row_scale_last)
+            rhs[-1] /= row_scale_last
+
+        jac = diags(
+            [lower_diag, main_diag, upper_diag],
+            offsets=[-1, 0, 1],
+            shape=(n_unknown, n_unknown),
+            format="csc",
+        )
+        delta = spsolve(jac, rhs)
+
+        step_rel = float(np.max(np.abs(delta) / np.maximum(np.abs(t[sl]), t_cold_k)))
+        if step_rel < tol:
+            t_cand = t.copy()
+            t_cand[sl] += delta
+            if np.all(t_cand > 0.0) and np.all(np.isfinite(t_cand)):
+                t = t_cand
+            converged = True
+            break
+
+        # Backtracking line search enforcing strict positivity T > 0 and decreasing residual norm
         alpha = 1.0
         res_norm = float(np.linalg.norm(res))
-        while alpha > 1e-6:
+        while alpha > 1e-8:
             t_cand = t.copy()
-            t_cand[1:-1] += alpha * delta
-            if np.all(t_cand > 0.0):
-                t_mid_c = 0.5 * (t_cand[:-1] + t_cand[1:])
-                k_mid_c = np.asarray(k_func(t_mid_c), dtype=float)
-                res_c = scale * (
-                    -k_mid_c[1:] * (t_cand[2:] - t_cand[1:-1])
-                    + k_mid_c[:-1] * (t_cand[1:-1] - t_cand[:-2])
-                ) - q_vec[1:-1]
-                if float(np.linalg.norm(res_c)) < res_norm or alpha < 1e-4:
+            t_cand[sl] += alpha * delta
+            if np.all(t_cand > 0.0) and np.all(np.isfinite(t_cand)):
+                res_c, _, _ = _residual(t_cand)
+                norm_c = float(np.linalg.norm(res_c))
+                if np.isfinite(norm_c) and (norm_c < res_norm or alpha < 1e-6):
                     t = t_cand
                     break
             alpha *= 0.5
         else:
-            t[1:-1] += alpha * delta
+            t_cand = t.copy()
+            t_cand[sl] += alpha * delta
+            if np.all(t_cand > 0.0):
+                t = t_cand
 
-    # Post-process exact discrete boundary fluxes including half-cells
     t_mid = 0.5 * (t[:-1] + t[1:])
     k_mid = np.asarray(k_func(t_mid), dtype=float)
     f_first = -area_m2 * k_mid[0] * (t[1] - t[0]) / h
     f_last = -area_m2 * k_mid[-1] * (t[-1] - t[-2]) / h
 
     q_hot_in = float(f_first - 0.5 * h * q_vec[0])
-    q_cold_out = float(f_last + 0.5 * h * q_vec[-1])
-    trapz_fn = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-    q_rf_total = float(trapz_fn(q_vec, x))
-    energy_res = float((q_cold_out - q_hot_in) - q_rf_total)
+    if use_robin:
+        q_cold_out, _ = _clamp_flux_and_deriv(float(t[-1]), t_cold_k, g_cold_w_per_k, cold_bc_exponent)
+    else:
+        q_cold_out = float(f_last + 0.5 * h * q_vec[-1] + cold_heat_input_w)
+
+    q_rf_total = _trapz(q_vec, x)
+    energy_res = float((q_cold_out - q_hot_in) - (q_rf_total + cold_heat_input_w))
 
     return ThermalSolveResult(
         x_m=x,
@@ -165,6 +287,8 @@ def solve_1d_thermal_pde(
         energy_balance_residual_w=energy_res,
         iterations=it,
         converged=converged,
+        cold_heat_input_w=float(cold_heat_input_w),
+        delta_t_clamp_k=float(t[-1] - t_cold_k),
     )
 
 
@@ -177,12 +301,37 @@ def analytical_constant_k_uniform_q(
     t_cold_k: float,
     q_prime_const: float,
 ) -> np.ndarray:
-    """Exact analytical solution for constant k and uniform linear heating q'."""
+    """Exact analytical solution for constant k, uniform heating q', and Dirichlet BCs."""
     return (
         t_hot_k
         + (t_cold_k - t_hot_k) * (x_m / length_m)
         + (q_prime_const / (2.0 * area_m2 * k_const)) * x_m * (length_m - x_m)
     )
+
+
+def analytical_constant_k_uniform_q_robin(
+    x_m: np.ndarray,
+    length_m: float,
+    area_m2: float,
+    k_const: float,
+    t_hot_k: float,
+    t_cold_k: float,
+    q_prime_const: float,
+    g_cold_w_per_k: float,
+    cold_heat_input_w: float = 0.0,
+) -> np.ndarray:
+    """Exact analytical solution for constant k, uniform q', and cold-end linear Robin BC.
+
+    Boundary condition at x = L:
+        -A * k * T'(L) + Q_atten = G_cold * (T(L) - T_cold)
+    """
+    ak = area_m2 * k_const
+    c1 = (
+        q_prime_const * length_m
+        + cold_heat_input_w
+        - g_cold_w_per_k * (t_hot_k - t_cold_k - (q_prime_const * length_m ** 2) / (2.0 * ak))
+    ) / (ak + g_cold_w_per_k * length_m)
+    return t_hot_k + c1 * x_m - (q_prime_const / (2.0 * ak)) * (x_m ** 2)
 
 
 def analytical_constant_k_exponential_q(
@@ -199,7 +348,6 @@ def analytical_constant_k_exponential_q(
     if alpha_np_per_m <= 0.0 or p_in_w == 0.0:
         return t_hot_k + (t_cold_k - t_hot_k) * (x_m / length_m)
     coeff = p_in_w / (2.0 * alpha_np_per_m * area_m2 * k_const)
-    # Particular solution: T_p(x) = -coeff * exp(-2*alpha*x)
     tp_0 = -coeff
     tp_l = -coeff * np.exp(-2.0 * alpha_np_per_m * length_m)
     c2 = t_hot_k - tp_0
