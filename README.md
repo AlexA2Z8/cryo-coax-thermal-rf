@@ -27,6 +27,12 @@ $$Q_{\text{clamp}}(T_L) = \frac{G_{\text{ref}} T_{\text{cold}}}{p}\left[\left(\f
 
 with $p = 1$ (metallic joint), $p = 4$ (Kapitza boundary) or $p = 5$ (electron–phonon coupling). The raised temperature $T_L$ then sets the attenuator's noise temperature.
 
+**Plate warming (optional).** Give a stage a `PlateCooling` curve and its plate settles where cooling matches the load from `n_lines` identical lines plus any background:
+
+$$n_{\text{lines}} Q_{\text{net}} + Q_{\text{background}} = Q_{\text{ref}}\,\frac{T^p - T_{\text{base}}^p}{T_{\text{ref}}^p - T_{\text{base}}^p}$$
+
+All clamp and plate temperatures along the line are solved together by Newton iteration, so heat passed on to a colder segment counts in every balance. Plates without a curve stay at their nominal temperature. `examples/plate_warming.py` shows this with published cooling powers for a Bluefors XLD400 ([Krinner et al., 2019](https://doi.org/10.1140/epjqt/s40507-019-0072-0)).
+
 * **Discretization:** Conservative node-centered finite-volume scheme with midpoint conductivity $k_{i+1/2} = k((T_i + T_{i+1})/2)$, preserving exact discrete energy conservation across boundary half-cells.
 * **Nonlinear solver:** Damped Newton–Raphson iteration using an exact sparse tridiagonal Jacobian (`scipy.sparse.linalg.spsolve`) with positivity-preserving backtracking line search.
 
@@ -43,7 +49,7 @@ By default the drive and the noise share one frequency, `freq_hz`. Pass `drive_f
 
 ### 3. Stage Heat Loads
 * `total_cold_stage_load_w`: heat arriving at a stage from its warmer side (coax plus attenuator).
-* `net_stage_load_w`: the same, minus heat leaving into the next colder segment. This is the value to compare with cooling power. At high drive the colder segment can push heat back up, making it larger than the total.
+* `net_stage_load_w`: the same, minus heat leaving into the next colder segment. Multiply it by the number of lines to compare with cooling power. At high drive the colder segment can push heat back up, making it larger than the total.
 
 `simulate_cryo_line` raises an error for invalid power, mismatched plate temperatures, an unconverged solve, or a superconductor at or above $T_c$, and warns when $k(T)$ is extrapolated beyond its data.
 
@@ -67,6 +73,7 @@ All checks are automated in `tests/` via `pytest` and GitHub Actions CI:
 * **Passive conduction integral:** Zero-RF nonlinear `SS304` solve ($300\,\text{K} \to 50\,\text{K}$) matches the exact thermal conductivity integral $(A/L)\int_{T_{\text{cold}}}^{T_{\text{hot}}} k(T)\,dT$ within $10^{-4}$.
 * **Discrete energy conservation:** $|(Q_{\text{cold}} - Q_{\text{hot,in}}) - Q_{\text{RF,total}}| < 10^{-13}\,\text{W}$.
 * **Whole-line energy balance:** Net stage loads plus transmitted RF equal the heat and RF power entering at 300 K, to $10^{-6}$ relative.
+* **Coupled plates:** Every plate's load matches its cooling curve to $10^{-5}$ relative, and a single-stage case matches an independent root find.
 * **Finite clamp limits:** Matches the analytical linear-clamp solution, and recovers the ideal ($G \to \infty$) and insulated ($G = 0$) limits.
 * **Distributed cable noise:** Matches the lumped-attenuator formula for an isothermal cable and independent quadrature for a 50 K to 4 K cable.
 * **Quantum noise limits:** Verifies $0\,\text{dB}$ passthrough, high-attenuation local thermal equilibrium, and exact $n_{\text{BE}} \leftrightarrow T_{\text{eff}}$ inversion.
@@ -76,7 +83,7 @@ All checks are automated in `tests/` via `pytest` and GitHub Actions CI:
 ## Assumptions & Limits of Validity (Where This Model Breaks Down)
 
 This model is intentionally a **1D continuum steady-state baseline**. It will diverge from real cryostat measurements when any of the following effects dominate:
-1. **Approximate thermalization:** Stage plates are held at fixed temperatures and do not warm under load. Finite clamps are optional, need user-supplied conductances, and are solved one segment at a time from warm to cold, so heat drawn by the next segment does not feed back into a clamp's temperature.
+1. **Simplified thermalization:** Clamp conductances and cooling curves are user-supplied. Cooling curves are independent of each other: in a real refrigerator, warming one plate also loads the colder ones and changes the $^3$He flow. All lines are assumed identical.
 2. **Simplified RF loss:** Conductor loss scales as $\sqrt{f}$ from a fixed 5 GHz value per material. Its temperature dependence and the anomalous skin effect in high-purity metals below $10\,\text{K}$ are not modeled. NbTi has no normal-state loss value, so segments reaching $T_c = 9.2\,\text{K}$ are rejected.
 3. **Dielectric conduction and loss:** PTFE dielectric thermal conduction (small compared to metallic shields above $1\,\text{K}$, non-negligible in superconducting NbTi below $1\,\text{K}$) and dielectric loss tangent $\tan\delta(T)$ are neglected.
 4. **Radiative heat loads & pulsed duty cycles:** Radiation through imperfect feedthrough shielding and transient self-heating during high-power microwave pulses are not captured by this steady-state 1D formulation.
@@ -89,6 +96,7 @@ This model is intentionally a **1D continuum steady-state baseline**. It will di
 pip install -e ".[dev]"
 pytest
 python examples/run_dilution_line.py
+python examples/plate_warming.py
 
 # Regenerate the figures in docs/
 python examples/plot_profiles.py

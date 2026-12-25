@@ -17,6 +17,7 @@ from .rf_noise import (
     effective_noise_temperature,
     propagate_photons_through_coax,
 )
+from .stage_coupling import PlateCooling
 from .analysis import (
     CoaxGeometry,
     StageSegment,
@@ -41,6 +42,7 @@ __all__ = [
     "cascaded_thermal_photons",
     "effective_noise_temperature",
     "propagate_photons_through_coax",
+    "PlateCooling",
     "CoaxGeometry",
     "StageSegment",
     "StageSummary",
