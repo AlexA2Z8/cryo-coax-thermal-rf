@@ -63,6 +63,18 @@ By default the drive and the noise share one frequency, `freq_hz`. Pass `drive_f
 
 In panel (b) of the second figure, each clamp law is fitted at a single published point (120 mK at 30 nW), so agreement there is by construction. The test is the slope: [Yeh et al. (2017)](https://doi.org/10.1063/1.4984894) measured $T_n \propto P_d^{1/5.4}$ above 1 nW, which the electron–phonon law ($p = 5$) follows most closely.
 
+### Splitting 60 dB between stages
+
+![Best attenuation split against line count and drive power](docs/attenuation_split.png)
+
+`examples/attenuation_split.py` tries every split of 60 dB over the 4K, Still, CP and MXC plates (5 dB steps) and keeps the lowest $n_{\text{th}}$ that leaves every plate within its rated temperature. Splits are written 4K/Still/CP/MXC; panels (a)–(c) use 100 µW continuous drive per line.
+
+* **Ideal attenuators:** the best split puts 30–40 dB at the MXC and moves attenuation to warmer stages as lines are added.
+* **Self-heating attenuators** (fitted to Yeh et al.): $n_{\text{th}}$ is over ten times higher and hardly depends on line count. The best split has 15 dB at the MXC. Without a Still attenuator, 25/0/20/15 gives about 20% less noise than the common 20/0/20/20.
+* **Cooling limit:** 20/0/20/20 takes the cold plate past its 140 mK rating above 356 lines (68 lines at 1 mW).
+
+`--checks` repeats the search with different cooling-curve exponents, clamp strengths and grid size. The self-heating result applies one measured attenuator to every attenuation value, and assumes continuous drive.
+
 ---
 
 ## Verification & Analytical Sanity Checks
@@ -101,4 +113,5 @@ python examples/plate_warming.py
 # Regenerate the figures in docs/
 python examples/plot_profiles.py
 python examples/plot_thermalization.py
+python examples/attenuation_split.py
 ```
